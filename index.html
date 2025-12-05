@@ -282,7 +282,7 @@ async function getAllProjects() {
 
         while (hasNextPage) {
             const params = new URLSearchParams({
-                first: '50', 
+                first: '100', 
                 ...(after ? { after } : {})
             });
 
@@ -380,7 +380,7 @@ async function getAllProjects() {
                 status.textContent = `Processed ${totalProcessed} projects...`;
             };
 
-            const CONCURRENCY = 5;
+            const CONCURRENCY = 10;
             const activePromises = [];
             
             for (const item of projects) {
