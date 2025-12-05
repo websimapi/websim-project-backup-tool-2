@@ -207,27 +207,61 @@ function logProjectStructure(name, id, files, htmlLength) {
     console.groupCollapsed(`📦 Project: ${name || 'Untitled'} (${id})`);
     
     if (htmlLength) {
-        console.log(`%c📄 index.html (Main Render) - ${(htmlLength/1024).toFixed(2)}KB`, "color: #2196F3");
+        console.log(
+            `%c📄 websim_rendered.html (Main Render) - ${(htmlLength / 1024).toFixed(2)}KB`,
+            "color: #2196F3"
+        );
     } else {
         console.log(`%c⚠️ No HTML content found`, "color: red");
     }
 
     const fileNames = Object.keys(files || {});
-    if (fileNames.length > 0) {
-        console.log(`%c📂 Extracted Source Files (${fileNames.length}):`, "font-weight: bold");
-        fileNames.forEach(name => {
-            let icon = '📄';
-            if (name.endsWith('.js')) icon = '📜';
-            if (name.endsWith('.css')) icon = '🎨';
-            if (name.endsWith('.html')) icon = '🌐';
-            if (name.endsWith('.json')) icon = '⚙️';
-            if (name.endsWith('.png') || name.endsWith('.jpg') || name.endsWith('.svg')) icon = '🖼️';
-            console.log(`  ${icon} ${name}`);
-        });
-    } else {
+    if (fileNames.length === 0) {
         console.log(`%cℹ️ No separate source files extracted from LLM output`, "color: gray");
+        console.groupEnd();
+        return;
     }
-    
+
+    // Categorize files by type for verbose tree logging
+    const htmlFiles = [];
+    const cssFiles = [];
+    const jsFiles = [];
+    const jsonFiles = [];
+    const assetFiles = [];
+
+    for (const fname of fileNames) {
+        if (fname.match(/\.html?$/i)) htmlFiles.push(fname);
+        else if (fname.match(/\.css$/i)) cssFiles.push(fname);
+        else if (fname.match(/\.m?js$/i)) jsFiles.push(fname);
+        else if (fname.match(/\.json$/i)) jsonFiles.push(fname);
+        else assetFiles.push(fname);
+    }
+
+    const logFileList = (label, list, color) => {
+        if (!list.length) return;
+        console.groupCollapsed(`%c${label} (${list.length})`, `color: ${color}; font-weight: bold`);
+        for (const name of list) {
+            let icon = '📄';
+            if (name.endsWith('.js') || name.endsWith('.mjs')) icon = '📜';
+            if (name.endsWith('.css')) icon = '🎨';
+            if (name.endsWith('.html') || name.endsWith('.htm')) icon = '🌐';
+            if (name.endsWith('.json')) icon = '⚙️';
+            if (name.match(/\.(png|jpe?g|gif|svg|webp|avif|ico)$/i)) icon = '🖼️';
+            if (name.match(/\.(mp3|wav|ogg|flac|m4a)$/i)) icon = '🎵';
+            if (name.match(/\.(mp4|webm|mov|avi)$/i)) icon = '🎞️';
+            console.log(`  ${icon} ${name}`);
+        }
+        console.groupEnd();
+    };
+
+    console.log(`%c📂 Extracted Files Total: ${fileNames.length}`, "font-weight: bold");
+
+    logFileList("HTML Files", htmlFiles, "#1976D2");
+    logFileList("CSS Files", cssFiles, "#388E3C");
+    logFileList("JS Files", jsFiles, "#F57C00");
+    logFileList("JSON Files", jsonFiles, "#7B1FA2");
+    logFileList("Asset Files (images/fonts/media/etc.)", assetFiles, "#455A64");
+
     console.groupEnd();
 }
 
