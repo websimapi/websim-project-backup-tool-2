@@ -124,6 +124,7 @@ button:hover {
     <p>Downloads source code and assets for all your projects into a ZIP file.</p>
     <div>
         <button id="downloadBtn">Start Backup & Download</button>
+        <button id="zipBtn" style="background: #2196F3; color: white; border: none; padding: 10px 20px; border-radius: 4px; cursor: pointer; font-size: 16px; margin-left: 10px;">Download ZIP (Current Progress)</button>
         <button id="resetBtn" style="background: #ef5350; display: none; color: white; border: none; padding: 10px 20px; border-radius: 4px; cursor: pointer; font-size: 16px; margin-left: 10px;">Reset Progress</button>
     </div>
     <div id="status"></div>
@@ -201,6 +202,74 @@ function updateProjectStatus(id, status, text) {
         el.textContent = text;
     }
 }
+
+async function downloadZipFromDB() {
+    const zipBtn = document.getElementById('zipBtn');
+    const originalBtnText = zipBtn.textContent;
+    
+    try {
+        zipBtn.disabled = true;
+        zipBtn.textContent = "Generating ZIP...";
+        
+        const db = await getDB();
+        const allProjects = await db.getAll('projects');
+        
+        if (allProjects.length === 0) {
+            alert("No projects backed up yet.");
+            return;
+        }
+
+        const zip = new JSZip();
+        const projectsFolder = zip.folder("projects");
+        const manifest = [];
+        
+        // Retrieve username for filename
+        let username = 'websim';
+        const savedState = await db.get('state', 'progress');
+        if (savedState && savedState.username) {
+            username = savedState.username;
+        } else {
+             const user = await window.websim.getCreatedBy();
+             if (user) username = user.username;
+        }
+        
+        for (const p of allProjects) {
+            const projectFolder = projectsFolder.folder(p.folderName);
+            if (p.html) projectFolder.file("index.html", p.html);
+            if (p.info) projectFolder.file("info.json", JSON.stringify(p.info, null, 2));
+            
+            manifest.push({
+                id: p.id,
+                title: p.title,
+                path: `projects/${p.folderName}/index.html`,
+                created_at: p.created_at,
+                ...(p.error ? { error: p.error } : {})
+            });
+        }
+        
+        zip.file("manifest.json", JSON.stringify(manifest, null, 2));
+        
+        const content = await zip.generateAsync({type: "blob"});
+        const url = URL.createObjectURL(content);
+        
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${username}-backup-snapshot-${new Date().toISOString().slice(0,10)}.zip`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        
+    } catch (e) {
+        console.error("Zip export error:", e);
+        alert("Error creating ZIP: " + e.message);
+    } finally {
+        zipBtn.disabled = false;
+        zipBtn.textContent = originalBtnText;
+    }
+}
+
+document.getElementById('zipBtn').addEventListener('click', downloadZipFromDB);
 
 async function getAllProjects() {
     const status = document.getElementById('status');
