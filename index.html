@@ -224,13 +224,29 @@ async function getAllProjects() {
             // Process each project in the current page
             for (const item of projects) {
                 const p = item.project;
-                const siteId = item.site.id;
                 
+                if (!p) continue;
+
                 // Add to UI List
                 const card = createProjectCard(p);
                 list.appendChild(card);
                 // Scroll to bottom of list
                 list.scrollTop = list.scrollHeight;
+                
+                if (!item.site) {
+                    updateProjectStatus(p.id, 'error', 'No Site Data');
+                    manifest.push({
+                        id: p.id,
+                        title: p.title,
+                        error: "No site data linked to project"
+                    });
+                    totalProcessed++;
+                    status.textContent = `Processed ${totalProcessed} projects...`;
+                    await new Promise(r => setTimeout(r, 50));
+                    continue;
+                }
+
+                const siteId = item.site.id;
                 
                 updateProjectStatus(p.id, 'fetching', 'Fetching source...');
                 
