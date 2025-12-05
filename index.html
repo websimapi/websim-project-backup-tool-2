@@ -282,7 +282,7 @@ async function getAllProjects() {
 
         while (hasNextPage) {
             const params = new URLSearchParams({
-                first: '20', 
+                first: '50', 
                 ...(after ? { after } : {})
             });
 
@@ -298,16 +298,16 @@ async function getAllProjects() {
                 break;
             }
 
-            // Process each project in the current page
-            for (const item of projects) {
+            // Process projects in parallel (concurrency: 5)
+            const processProject = async (item) => {
                 const p = item.project;
-                if (!p) continue;
+                if (!p) return;
                 
                 // Check if already in DB (processed)
                 const existing = await db.get('projects', p.id);
                 if (existing) {
                     console.log(`Skipping ${p.id} (already processed)`);
-                    continue;
+                    return;
                 }
 
                 // Add to UI List
@@ -378,9 +378,22 @@ async function getAllProjects() {
                 
                 totalProcessed++;
                 status.textContent = `Processed ${totalProcessed} projects...`;
+            };
+
+            const CONCURRENCY = 5;
+            const activePromises = [];
+            
+            for (const item of projects) {
+                const promise = processProject(item).then(() => {
+                    activePromises.splice(activePromises.indexOf(promise), 1);
+                });
+                activePromises.push(promise);
                 
-                await new Promise(r => setTimeout(r, 50));
+                if (activePromises.length >= CONCURRENCY) {
+                    await Promise.race(activePromises);
+                }
             }
+            await Promise.all(activePromises);
 
             hasNextPage = data.projects.meta.has_next_page;
             after = data.projects.meta.end_cursor;
