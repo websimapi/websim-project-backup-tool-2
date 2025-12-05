@@ -203,6 +203,20 @@ function updateProjectStatus(id, status, text) {
     }
 }
 
+function extractFilesFromYapping(yapping) {
+    if (!yapping) return {};
+    const files = {};
+    // Regex to match code blocks with filenames: ```ext filename OR ```filename
+    const regex = /```(?:[\w+\-]+\s+)?([a-zA-Z0-9_\-\/.]+\.[a-zA-Z0-9]+)\n([\s\S]*?)```/g;
+    let match;
+    while ((match = regex.exec(yapping)) !== null) {
+        const filename = match[1].trim();
+        const content = match[2]; 
+        files[filename] = content;
+    }
+    return files;
+}
+
 async function downloadZipFromDB() {
     const zipBtn = document.getElementById('zipBtn');
     const originalBtnText = zipBtn.textContent;
@@ -235,13 +249,36 @@ async function downloadZipFromDB() {
         
         for (const p of allProjects) {
             const projectFolder = projectsFolder.folder(p.folderName);
-            if (p.html) projectFolder.file("index.html", p.html);
+            
+            // 1. Save extracted source files (if any)
+            let hasSourceFiles = false;
+            if (p.files && Object.keys(p.files).length > 0) {
+                hasSourceFiles = true;
+                // Save extracted files to root of project folder
+                for (const [filename, content] of Object.entries(p.files)) {
+                    projectFolder.file(filename, content);
+                }
+                
+                // If index.html was extracted, we might want to save the raw websim render as a backup
+                if (p.html && p.files['index.html']) {
+                    projectFolder.file("websim_rendered.html", p.html);
+                } else if (p.html) {
+                    // If no index.html extracted, use the rendered one
+                    projectFolder.file("index.html", p.html);
+                }
+            } else {
+                // No files extracted, just dump the HTML
+                if (p.html) projectFolder.file("index.html", p.html);
+            }
+
+            // 2. Save Metadata
             if (p.info) projectFolder.file("info.json", JSON.stringify(p.info, null, 2));
             
             manifest.push({
                 id: p.id,
                 title: p.title,
-                path: `projects/${p.folderName}/index.html`,
+                path: `projects/${p.folderName}/${hasSourceFiles && p.files['index.html'] ? 'index.html' : 'websim_rendered.html'}`,
+                files_count: p.files ? Object.keys(p.files).length : 0,
                 created_at: p.created_at,
                 ...(p.error ? { error: p.error } : {})
             });
@@ -292,10 +329,6 @@ async function getAllProjects() {
         const db = await getDB();
         const savedState = await db.get('state', 'progress');
         
-        const zip = new JSZip();
-        const manifest = [];
-        const projectsFolder = zip.folder("projects");
-        
         let hasNextPage = true;
         let after = null;
         let pageNum = 1;
@@ -308,30 +341,15 @@ async function getAllProjects() {
             
             const cachedProjects = await db.getAll('projects');
             
-            // Reconstruct ZIP and UI from cache
+            // Reconstruct UI from cache
             for (const p of cachedProjects) {
-                // Add to UI
                 const card = createProjectCard({
                     id: p.id,
                     title: p.title,
                     created_at: p.created_at
                 });
                 list.appendChild(card);
-                updateProjectStatus(p.id, 'done', 'Restored');
-                
-                // Add to ZIP
-                const projectFolder = projectsFolder.folder(p.folderName);
-                if (p.html) projectFolder.file("index.html", p.html);
-                if (p.info) projectFolder.file("info.json", JSON.stringify(p.info, null, 2));
-                
-                // Add to manifest
-                manifest.push({
-                    id: p.id,
-                    title: p.title,
-                    path: `projects/${p.folderName}/index.html`,
-                    created_at: p.created_at,
-                    ...(p.error ? { error: p.error } : {})
-                });
+                updateProjectStatus(p.id, 'done', `Restored (${p.files ? Object.keys(p.files).length : 0} files)`);
             }
             
             after = savedState.after;
@@ -367,7 +385,7 @@ async function getAllProjects() {
                 break;
             }
 
-            // Process projects in parallel (concurrency: 5)
+            // Process projects in parallel
             const processProject = async (item) => {
                 const p = item.project;
                 if (!p) return;
@@ -388,18 +406,13 @@ async function getAllProjects() {
                     id: p.id,
                     title: p.title,
                     created_at: p.created_at,
-                    folderName: `${(p.title || 'untitled').replace(/[^a-z0-9]/gi, '_').substring(0, 50)}-${p.id}`
+                    folderName: `${(p.title || 'untitled').replace(/[^a-z0-9]/gi, '_').substring(0, 50)}-${p.id}`,
+                    files: {}
                 };
 
                 if (!item.site) {
                     updateProjectStatus(p.id, 'error', 'No Site Data');
                     dbEntry.error = "No site data linked to project";
-                    
-                    manifest.push({
-                        id: p.id,
-                        title: p.title,
-                        error: "No site data linked to project"
-                    });
                 } else {
                     const siteId = item.site.id;
                     updateProjectStatus(p.id, 'fetching', 'Fetching source...');
@@ -408,37 +421,27 @@ async function getAllProjects() {
                         const siteRes = await fetchWithRetry(`/api/v1/sites/${siteId}`);
                         const siteData = await siteRes.json();
                         
-                        const folderName = dbEntry.folderName;
-                        const projectFolder = projectsFolder.folder(folderName);
-                        
-                        // Save HTML
+                        // 1. Save main HTML
                         if (siteData.site && siteData.site.html) {
-                            projectFolder.file("index.html", siteData.site.html);
                             dbEntry.html = siteData.site.html;
                         }
-                        
-                        // Save Metadata
-                        projectFolder.file("info.json", JSON.stringify(item, null, 2));
-                        dbEntry.info = item;
-                        
-                        // Add to manifest
-                        manifest.push({
-                            id: p.id,
-                            title: p.title,
-                            path: `projects/${folderName}/index.html`,
-                            created_at: p.created_at
-                        });
 
-                        updateProjectStatus(p.id, 'done', 'Backed up');
+                        // 2. Extract Files from Yapping (LLM Output)
+                        if (siteData.site && siteData.site.yapping) {
+                            const extractedFiles = extractFilesFromYapping(siteData.site.yapping);
+                            dbEntry.files = extractedFiles;
+                        }
+                        
+                        // 3. Save Metadata (Full item)
+                        dbEntry.info = item;
+
+                        const fileCount = Object.keys(dbEntry.files || {}).length;
+                        updateProjectStatus(p.id, 'done', `Backed up (${fileCount} files)`);
+                        
                     } catch (err) {
                         console.error(`Failed to backup ${p.id}`, err);
                         updateProjectStatus(p.id, 'error', 'Failed');
                         dbEntry.error = err.message;
-                        manifest.push({
-                            id: p.id,
-                            title: p.title,
-                            error: err.message
-                        });
                     }
                 }
                 
@@ -476,52 +479,16 @@ async function getAllProjects() {
             });
         }
         
-        status.textContent = 'Generating ZIP file...';
-        status.className = 'loading';
-        
-        // Add manifest
-        zip.file("manifest.json", JSON.stringify(manifest, null, 2));
-        
-        // Generate blob
-        const content = await zip.generateAsync({type: "blob"});
-        const url = URL.createObjectURL(content);
-        
-        // Popout download
-        const downloadWindow = window.open('', '_blank');
-        if (downloadWindow) {
-            downloadWindow.document.write(`
-                <html>
-                <head>
-                    <title>Downloading Backup...</title>
-                    <style>
-                        body { font-family: Arial; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; background: #f0f0f0; text-align: center; }
-                        .box { background: white; padding: 40px; border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); }
-                        h2 { color: #333; }
-                        p { color: #666; }
-                    </style>
-                </head>
-                <body>
-                    <div class="box">
-                        <h2>Download Starting...</h2>
-                        <p>Your project backup (${(content.size / 1024 / 1024).toFixed(2)} MB) is being prepared.</p>
-                        <p>If it doesn't start automatically, <a id="dl" href="${url}" download="${user.username}-websim-backup.zip">click here</a>.</p>
-                    </div>
-                    <script>
-                        const a = document.getElementById('dl');
-                        a.click();
-                    </scrip`+`t>
-                </body>
-                </html>
-            `);
-        }
-
-        URL.revokeObjectURL(url); 
-        status.textContent = `Success! Downloaded ${totalProcessed} projects.`;
+        status.textContent = 'Processing completed. Click Download ZIP.';
         status.className = 'success';
         btn.disabled = false;
         
-        // Note: We deliberately do NOT clear the DB here, in case the download fails or user wants to re-download.
-        // User must use "Reset" button to clear.
+        // Auto-download when done? Maybe let user decide.
+        // But the previous implementation downloaded automatically. 
+        // Let's trigger the download logic via the DB function for consistency.
+        if (confirm('Backup completed! Download ZIP now?')) {
+            downloadZipFromDB();
+        }
 
     } catch (error) {
         console.error('Error:', error);
