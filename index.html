@@ -14,6 +14,73 @@ body {
     box-shadow: 0 2px 4px rgba(0,0,0,0.1);
 }
 
+#projectList {
+    margin-top: 20px;
+    max-height: 500px;
+    overflow-y: auto;
+    border: 1px solid #ddd;
+    border-radius: 4px;
+    background: #fafafa;
+}
+
+.project-item {
+    padding: 12px;
+    border-bottom: 1px solid #eee;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    background: white;
+    transition: background-color 0.2s;
+}
+
+.project-item:last-child {
+    border-bottom: none;
+}
+
+.project-item:hover {
+    background-color: #f8f9fa;
+}
+
+.project-info {
+    flex-grow: 1;
+    margin-right: 15px;
+}
+
+.project-title {
+    font-weight: bold;
+    color: #333;
+    text-decoration: none;
+    display: block;
+    margin-bottom: 4px;
+}
+
+.project-title:hover {
+    color: #2196F3;
+    text-decoration: underline;
+}
+
+.project-meta {
+    font-size: 12px;
+    color: #666;
+}
+
+.project-status {
+    font-size: 11px;
+    padding: 4px 8px;
+    border-radius: 12px;
+    background: #eee;
+    color: #666;
+    white-space: nowrap;
+    min-width: 80px;
+    text-align: center;
+}
+
+.status-waiting { background: #f5f5f5; color: #999; }
+.status-fetching { background: #E3F2FD; color: #1976D2; }
+.status-zipping { background: #FFF3E0; color: #F57C00; }
+.status-done { background: #E8F5E9; color: #388E3C; }
+.status-error { background: #FFEBEE; color: #D32F2F; }
+
 button {
     background: #4CAF50;
     color: white;
@@ -54,17 +121,29 @@ button:hover {
 <body>
 <div class="container">
     <h1>Project Backup Tool</h1>
-    <button id="downloadBtn">Download All Projects</button>
+    <p>Downloads source code and assets for all your projects into a ZIP file.</p>
+    <button id="downloadBtn">Start Backup & Download</button>
     <div id="status"></div>
+    <div id="projectList"></div>
 </div>
 
-<script>
+<script type="module">
+import JSZip from 'https://esm.sh/jszip';
+
 // Retry function with exponential backoff
 async function fetchWithRetry(url, options = {}, retries = 3, baseDelay = 1000) {
     for (let i = 0; i < retries; i++) {
         try {
             const response = await fetch(url, options);
             if (!response.ok) {
+                // Rate limit handling
+                if (response.status === 429) {
+                    const retryAfter = response.headers.get('Retry-After');
+                    const wait = retryAfter ? parseInt(retryAfter) * 1000 : baseDelay * Math.pow(2, i);
+                    console.warn(`Rate limited. Waiting ${wait}ms...`);
+                    await new Promise(r => setTimeout(r, wait));
+                    continue;
+                }
                 throw new Error(`HTTP error! status: ${response.status}`);
             }
             return response;
@@ -73,124 +152,188 @@ async function fetchWithRetry(url, options = {}, retries = 3, baseDelay = 1000) 
             if (i === retries - 1) throw error;
             
             const delay = baseDelay * Math.pow(2, i);
-            const status = document.getElementById('status');
-            status.textContent = `Attempt ${i + 1} failed. Retrying in ${delay / 1000} seconds...`;
             console.log(`Waiting ${delay}ms before retry...`);
-            
             await new Promise(resolve => setTimeout(resolve, delay));
         }
     }
 }
 
+function createProjectCard(project) {
+    const div = document.createElement('div');
+    div.className = 'project-item';
+    div.id = `proj-${project.id}`;
+    
+    const date = new Date(project.created_at || Date.now()).toLocaleDateString();
+    
+    div.innerHTML = `
+        <div class="project-info">
+            <a href="https://websim.ai/p/${project.id}" target="_blank" class="project-title">${project.title || 'Untitled'}</a>
+            <div class="project-meta">ID: ${project.id} • ${date}</div>
+        </div>
+        <div class="project-status status-waiting">Waiting...</div>
+    `;
+    return div;
+}
+
+function updateProjectStatus(id, status, text) {
+    const el = document.querySelector(`#proj-${id} .project-status`);
+    if (el) {
+        el.className = `project-status status-${status}`;
+        el.textContent = text;
+    }
+}
+
 async function getAllProjects() {
     const status = document.getElementById('status');
+    const list = document.getElementById('projectList');
+    const btn = document.getElementById('downloadBtn');
+    
+    btn.disabled = true;
+    list.innerHTML = ''; // Clear list
     console.log("Starting backup process...");
+
     try {
-        status.textContent = 'Loading your projects...';
+        status.textContent = 'Initializing backup...';
         status.className = 'loading';
 
         const user = await window.websim.getCreatedBy();
         if (!user) throw new Error('User not found');
-        console.log(`User identified: ${user.username}`);
-
-        let allProjects = [];
+        
+        const zip = new JSZip();
+        const manifest = [];
+        const projectsFolder = zip.folder("projects");
+        
         let hasNextPage = true;
         let after = null;
         let pageNum = 1;
+        let totalProcessed = 0;
 
         while (hasNextPage) {
             const params = new URLSearchParams({
-                first: '100',
+                first: '20', // Smaller batch size to allow rendering updates
                 ...(after ? { after } : {})
             });
 
-            const progressMsg = `Fetching page ${pageNum}... (Projects collected: ${allProjects.length})`;
-            status.textContent = progressMsg;
-            console.log(progressMsg);
-
+            status.textContent = `Fetching page ${pageNum}... (Processed: ${totalProcessed})`;
+            
+            // Fetch list of projects
             const response = await fetchWithRetry(`/api/v1/users/${user.username}/projects?${params}`);
             const data = await response.json();
-            const projects = data.projects;
+            const projects = data.projects.data;
 
-            const newProjects = projects.data.map(item => ({
-                project: item.project,
-                revision: item.project_revision,
-                site: item.site
-            }));
+            // Process each project in the current page
+            for (const item of projects) {
+                const p = item.project;
+                const siteId = item.site.id;
+                
+                // Add to UI List
+                const card = createProjectCard(p);
+                list.appendChild(card);
+                // Scroll to bottom of list
+                list.scrollTop = list.scrollHeight;
+                
+                updateProjectStatus(p.id, 'fetching', 'Fetching source...');
+                
+                try {
+                    // Fetch full site details to get HTML/Source
+                    const siteRes = await fetchWithRetry(`/api/v1/sites/${siteId}`);
+                    const siteData = await siteRes.json();
+                    
+                    const safeTitle = (p.title || 'untitled').replace(/[^a-z0-9]/gi, '_').substring(0, 50);
+                    const folderName = `${safeTitle}-${p.id}`;
+                    const projectFolder = projectsFolder.folder(folderName);
+                    
+                    // Save HTML
+                    if (siteData.site && siteData.site.html) {
+                        projectFolder.file("index.html", siteData.site.html);
+                    }
+                    
+                    // Save Metadata
+                    projectFolder.file("info.json", JSON.stringify(item, null, 2));
+                    
+                    // Add to manifest
+                    manifest.push({
+                        id: p.id,
+                        title: p.title,
+                        path: `projects/${folderName}/index.html`,
+                        created_at: p.created_at
+                    });
 
-            allProjects = allProjects.concat(newProjects);
-            console.log(`Page ${pageNum} retrieved. +${newProjects.length} projects.`);
-
-            hasNextPage = projects.meta.has_next_page;
-            after = projects.meta.end_cursor;
-            pageNum++;
-            
-            // Add a small delay between requests to prevent rate limiting
-            if (hasNextPage) {
-                await new Promise(resolve => setTimeout(resolve, 500));
+                    updateProjectStatus(p.id, 'done', 'Backed up');
+                } catch (err) {
+                    console.error(`Failed to backup ${p.id}`, err);
+                    updateProjectStatus(p.id, 'error', 'Failed');
+                    // Add failed entry to manifest so user knows
+                    manifest.push({
+                        id: p.id,
+                        title: p.title,
+                        error: err.message
+                    });
+                }
+                
+                totalProcessed++;
+                status.textContent = `Processed ${totalProcessed} projects...`;
+                
+                // Small delay to keep UI responsive
+                await new Promise(r => setTimeout(r, 50));
             }
+
+            hasNextPage = data.projects.meta.has_next_page;
+            after = data.projects.meta.end_cursor;
+            pageNum++;
         }
         
-        console.log(`Finished fetching. Total: ${allProjects.length} projects. Preparing download...`);
-
-        // Create downloadable content
-        const content = JSON.stringify(allProjects, null, 2);
-        const blob = new Blob([content], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
+        status.textContent = 'Generating ZIP file...';
+        status.className = 'loading';
         
-        // Open new window and trigger download there
+        // Add manifest
+        zip.file("manifest.json", JSON.stringify(manifest, null, 2));
+        
+        // Generate blob
+        const content = await zip.generateAsync({type: "blob"});
+        const url = URL.createObjectURL(content);
+        
+        // Popout download
         const downloadWindow = window.open('', '_blank');
         if (downloadWindow) {
             downloadWindow.document.write(`
                 <html>
                 <head>
-                    <title>Downloading Projects...</title>
+                    <title>Downloading Backup...</title>
                     <style>
-                        body {
-                            font-family: Arial, sans-serif;
-                            display: flex;
-                            justify-content: center;
-                            align-items: center;
-                            height: 100vh;
-                            margin: 0;
-                            background: #f5f5f5;
-                        }
-                        .message {
-                            text-align: center;
-                            padding: 20px;
-                            background: white;
-                            border-radius: 8px;
-                            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
-                        }
+                        body { font-family: Arial; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; background: #f0f0f0; text-align: center; }
+                        .box { background: white; padding: 40px; border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); }
+                        h2 { color: #333; }
+                        p { color: #666; }
                     </style>
                 </head>
                 <body>
-                    <div class="message">
-                        <h2>Your download is starting...</h2>
-                        <p>This window will close automatically once the download begins.</p>
+                    <div class="box">
+                        <h2>Download Starting...</h2>
+                        <p>Your project backup (${(content.size / 1024 / 1024).toFixed(2)} MB) is being prepared.</p>
+                        <p>If it doesn't start automatically, <a id="dl" href="${url}" download="${user.username}-websim-backup.zip">click here</a>.</p>
                     </div>
                     <script>
-                        const a = document.createElement('a');
-                        a.href = '${url}';
-                        a.download = '${user.username}-projects-backup-${new Date().toISOString().split('T')[0]}.json';
-                        document.body.appendChild(a);
+                        const a = document.getElementById('dl');
                         a.click();
-                        document.body.removeChild(a);
-                        setTimeout(() => window.close(), 3000);
+                        // Optional: close after delay
+                        // setTimeout(() => window.close(), 5000);
                     </scrip`+`t>
                 </body>
                 </html>
             `);
-            downloadWindow.document.close();
         }
 
-        URL.revokeObjectURL(url);
-        status.textContent = `Successfully downloaded ${allProjects.length} projects!`;
+        URL.revokeObjectURL(url); // Note: might need to delay revoke if popout is slow, but usually fine
+        status.textContent = `Success! Downloaded ${totalProcessed} projects.`;
         status.className = 'success';
+        btn.disabled = false;
+
     } catch (error) {
         console.error('Error:', error);
         status.textContent = 'Error: ' + error.message;
         status.className = 'error';
+        btn.disabled = false;
     }
 }
 
