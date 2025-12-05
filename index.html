@@ -1,0 +1,200 @@
+<html><head><base href="https://websim.ai/" /><style>
+body {
+    font-family: Arial, sans-serif;
+    max-width: 800px;
+    margin: 0 auto;
+    padding: 20px;
+    background: #f5f5f5;
+}
+
+.container {
+    background: white;
+    padding: 20px;
+    border-radius: 8px;
+    box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+}
+
+button {
+    background: #4CAF50;
+    color: white;
+    border: none;
+    padding: 10px 20px;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 16px;
+    margin: 10px 0;
+    transition: background 0.3s ease;
+}
+
+button:hover {
+    background: #45a049;
+}
+
+#status {
+    margin: 10px 0;
+    padding: 10px;
+    border-radius: 4px;
+}
+
+.loading {
+    color: #2196F3;
+    background: #E3F2FD;
+}
+
+.success {
+    color: #4CAF50;
+    background: #E8F5E9;
+}
+
+.error {
+    color: #f44336;
+    background: #FFEBEE;
+}
+</style></head>
+<body>
+<div class="container">
+    <h1>Project Backup Tool</h1>
+    <button id="downloadBtn">Download All Projects</button>
+    <div id="status"></div>
+</div>
+
+<script>
+// Retry function with exponential backoff
+async function fetchWithRetry(url, options = {}, retries = 3, baseDelay = 1000) {
+    for (let i = 0; i < retries; i++) {
+        try {
+            const response = await fetch(url, options);
+            if (!response.ok) {
+                throw new Error(`HTTP error! status: ${response.status}`);
+            }
+            return response;
+        } catch (error) {
+            console.warn(`Fetch attempt ${i + 1} failed:`, error);
+            if (i === retries - 1) throw error;
+            
+            const delay = baseDelay * Math.pow(2, i);
+            const status = document.getElementById('status');
+            status.textContent = `Attempt ${i + 1} failed. Retrying in ${delay / 1000} seconds...`;
+            console.log(`Waiting ${delay}ms before retry...`);
+            
+            await new Promise(resolve => setTimeout(resolve, delay));
+        }
+    }
+}
+
+async function getAllProjects() {
+    const status = document.getElementById('status');
+    console.log("Starting backup process...");
+    try {
+        status.textContent = 'Loading your projects...';
+        status.className = 'loading';
+
+        const user = await window.websim.getCreatedBy();
+        if (!user) throw new Error('User not found');
+        console.log(`User identified: ${user.username}`);
+
+        let allProjects = [];
+        let hasNextPage = true;
+        let after = null;
+        let pageNum = 1;
+
+        while (hasNextPage) {
+            const params = new URLSearchParams({
+                first: '100',
+                ...(after ? { after } : {})
+            });
+
+            const progressMsg = `Fetching page ${pageNum}... (Projects collected: ${allProjects.length})`;
+            status.textContent = progressMsg;
+            console.log(progressMsg);
+
+            const response = await fetchWithRetry(`/api/v1/users/${user.username}/projects?${params}`);
+            const data = await response.json();
+            const projects = data.projects;
+
+            const newProjects = projects.data.map(item => ({
+                project: item.project,
+                revision: item.project_revision,
+                site: item.site
+            }));
+
+            allProjects = allProjects.concat(newProjects);
+            console.log(`Page ${pageNum} retrieved. +${newProjects.length} projects.`);
+
+            hasNextPage = projects.meta.has_next_page;
+            after = projects.meta.end_cursor;
+            pageNum++;
+            
+            // Add a small delay between requests to prevent rate limiting
+            if (hasNextPage) {
+                await new Promise(resolve => setTimeout(resolve, 500));
+            }
+        }
+        
+        console.log(`Finished fetching. Total: ${allProjects.length} projects. Preparing download...`);
+
+        // Create downloadable content
+        const content = JSON.stringify(allProjects, null, 2);
+        const blob = new Blob([content], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        
+        // Open new window and trigger download there
+        const downloadWindow = window.open('', '_blank');
+        if (downloadWindow) {
+            downloadWindow.document.write(`
+                <html>
+                <head>
+                    <title>Downloading Projects...</title>
+                    <style>
+                        body {
+                            font-family: Arial, sans-serif;
+                            display: flex;
+                            justify-content: center;
+                            align-items: center;
+                            height: 100vh;
+                            margin: 0;
+                            background: #f5f5f5;
+                        }
+                        .message {
+                            text-align: center;
+                            padding: 20px;
+                            background: white;
+                            border-radius: 8px;
+                            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+                        }
+                    </style>
+                </head>
+                <body>
+                    <div class="message">
+                        <h2>Your download is starting...</h2>
+                        <p>This window will close automatically once the download begins.</p>
+                    </div>
+                    <script>
+                        const a = document.createElement('a');
+                        a.href = '${url}';
+                        a.download = '${user.username}-projects-backup-${new Date().toISOString().split('T')[0]}.json';
+                        document.body.appendChild(a);
+                        a.click();
+                        document.body.removeChild(a);
+                        setTimeout(() => window.close(), 3000);
+                    </scrip`+`t>
+                </body>
+                </html>
+            `);
+            downloadWindow.document.close();
+        }
+
+        URL.revokeObjectURL(url);
+        status.textContent = `Successfully downloaded ${allProjects.length} projects!`;
+        status.className = 'success';
+    } catch (error) {
+        console.error('Error:', error);
+        status.textContent = 'Error: ' + error.message;
+        status.className = 'error';
+    }
+}
+
+document.getElementById('downloadBtn').addEventListener('click', getAllProjects);
+</script>
+<script defer src="https://static.cloudflareinsights.com/beacon.min.js/v8c78df7c7c0f484497ecbca7046644da1771523124516" integrity="sha512-8DS7rgIrAmghBFwoOTujcf6D9rXvH8xm8JQ1Ja01h9QX8EzXldiszufYa4IFfKdLUKTTrnSFXLDkUEOTrZQ8Qg==" data-cf-beacon='{"version":"2024.11.0","token":"4c6229722a6346bc8eb5cb0e5eae5d41","server_timing":{"name":{"cfCacheStatus":true,"cfEdge":true,"cfExtPri":true,"cfL4":true,"cfOrigin":true,"cfSpeedBrain":true},"location_startswith":null}}' crossorigin="anonymous"></script>
+</body></html>
