@@ -223,21 +223,24 @@ async function downloadZipFromDB() {
     
     try {
         zipBtn.disabled = true;
-        zipBtn.textContent = "Generating ZIP...";
+        zipBtn.textContent = "Preparing ZIP...";
+        console.log("[ZIP] Starting ZIP generation process...");
         
         const db = await getDB();
-        const allProjects = await db.getAll('projects');
+        // Get keys first to allow chunked processing
+        const keys = await db.getAllKeys('projects');
         
-        if (allProjects.length === 0) {
+        if (keys.length === 0) {
             alert("No projects backed up yet.");
             return;
         }
+
+        console.log(`[ZIP] Found ${keys.length} projects in database.`);
 
         const zip = new JSZip();
         const projectsFolder = zip.folder("projects");
         const manifest = [];
         
-        // Retrieve username for filename
         let username = 'websim';
         const savedState = await db.get('state', 'progress');
         if (savedState && savedState.username) {
@@ -247,48 +250,77 @@ async function downloadZipFromDB() {
              if (user) username = user.username;
         }
         
-        for (const p of allProjects) {
-            const projectFolder = projectsFolder.folder(p.folderName);
-            
-            // 1. Save extracted source files (if any)
-            let hasSourceFiles = false;
-            if (p.files && Object.keys(p.files).length > 0) {
-                hasSourceFiles = true;
-                // Save extracted files to root of project folder
-                for (const [filename, content] of Object.entries(p.files)) {
-                    projectFolder.file(filename, content);
-                }
-                
-                // If index.html was extracted, we might want to save the raw websim render as a backup
-                if (p.html && p.files['index.html']) {
-                    projectFolder.file("websim_rendered.html", p.html);
-                } else if (p.html) {
-                    // If no index.html extracted, use the rendered one
-                    projectFolder.file("index.html", p.html);
-                }
-            } else {
-                // No files extracted, just dump the HTML
-                if (p.html) projectFolder.file("index.html", p.html);
-            }
+        const BATCH_SIZE = 100;
+        let processedCount = 0;
 
-            // 2. Save Metadata
-            if (p.info) projectFolder.file("info.json", JSON.stringify(p.info, null, 2));
+        for (let i = 0; i < keys.length; i += BATCH_SIZE) {
+            const batchKeys = keys.slice(i, i + BATCH_SIZE);
+            console.log(`[ZIP] Loading batch ${Math.floor(i/BATCH_SIZE) + 1} (${batchKeys.length} items)...`);
             
-            manifest.push({
-                id: p.id,
-                title: p.title,
-                path: `projects/${p.folderName}/${hasSourceFiles && p.files['index.html'] ? 'index.html' : 'websim_rendered.html'}`,
-                files_count: p.files ? Object.keys(p.files).length : 0,
-                created_at: p.created_at,
-                ...(p.error ? { error: p.error } : {})
-            });
+            // Load batch from DB
+            const batchPromises = batchKeys.map(key => db.get('projects', key));
+            const batchProjects = await Promise.all(batchPromises);
+            
+            console.log(`[ZIP] Adding ${batchProjects.length} projects to archive...`);
+
+            for (const p of batchProjects) {
+                if (!p) continue;
+                
+                const folderName = p.folderName || `${(p.title || 'untitled').replace(/[^a-z0-9]/gi, '_').substring(0, 50)}-${p.id}`;
+                const projectFolder = projectsFolder.folder(folderName);
+                
+                // 1. Source Files
+                let hasSourceFiles = false;
+                if (p.files && Object.keys(p.files).length > 0) {
+                    hasSourceFiles = true;
+                    for (const [filename, content] of Object.entries(p.files)) {
+                        projectFolder.file(filename, content);
+                    }
+                    
+                    if (p.html && p.files['index.html']) {
+                        projectFolder.file("websim_rendered.html", p.html);
+                    } else if (p.html) {
+                        projectFolder.file("index.html", p.html);
+                    }
+                } else {
+                    if (p.html) projectFolder.file("index.html", p.html);
+                }
+
+                // 2. Metadata
+                if (p.info) projectFolder.file("info.json", JSON.stringify(p.info, null, 2));
+                
+                manifest.push({
+                    id: p.id,
+                    title: p.title,
+                    path: `projects/${folderName}/${hasSourceFiles && p.files['index.html'] ? 'index.html' : 'websim_rendered.html'}`,
+                    files_count: p.files ? Object.keys(p.files).length : 0,
+                    created_at: p.created_at,
+                    ...(p.error ? { error: p.error } : {})
+                });
+            }
+            
+            processedCount += batchProjects.length;
+            zipBtn.textContent = `Zipping: ${processedCount}/${keys.length}`;
+            console.log(`[ZIP] Progress: ${processedCount}/${keys.length} processed.`);
+            
+            // Allow UI update
+            await new Promise(r => setTimeout(r, 0));
         }
         
         zip.file("manifest.json", JSON.stringify(manifest, null, 2));
         
-        const content = await zip.generateAsync({type: "blob"});
-        const url = URL.createObjectURL(content);
+        console.log("[ZIP] Compressing archive...");
+        zipBtn.textContent = "Compressing...";
         
+        const content = await zip.generateAsync({
+            type: "blob",
+            compression: "DEFLATE",
+            compressionOptions: { level: 5 }
+        });
+        
+        console.log(`[ZIP] ZIP created! Size: ${(content.size / 1024 / 1024).toFixed(2)} MB`);
+        
+        const url = URL.createObjectURL(content);
         const a = document.createElement('a');
         a.href = url;
         a.download = `${username}-backup-snapshot-${new Date().toISOString().slice(0,10)}.zip`;
@@ -296,6 +328,7 @@ async function downloadZipFromDB() {
         a.click();
         document.body.removeChild(a);
         URL.revokeObjectURL(url);
+        console.log("[ZIP] Download triggered.");
         
     } catch (e) {
         console.error("Zip export error:", e);
