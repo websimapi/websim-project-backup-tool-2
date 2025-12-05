@@ -203,6 +203,34 @@ function updateProjectStatus(id, status, text) {
     }
 }
 
+function logProjectStructure(name, id, files, htmlLength) {
+    console.groupCollapsed(`📦 Project: ${name || 'Untitled'} (${id})`);
+    
+    if (htmlLength) {
+        console.log(`%c📄 index.html (Main Render) - ${(htmlLength/1024).toFixed(2)}KB`, "color: #2196F3");
+    } else {
+        console.log(`%c⚠️ No HTML content found`, "color: red");
+    }
+
+    const fileNames = Object.keys(files || {});
+    if (fileNames.length > 0) {
+        console.log(`%c📂 Extracted Source Files (${fileNames.length}):`, "font-weight: bold");
+        fileNames.forEach(name => {
+            let icon = '📄';
+            if (name.endsWith('.js')) icon = '📜';
+            if (name.endsWith('.css')) icon = '🎨';
+            if (name.endsWith('.html')) icon = '🌐';
+            if (name.endsWith('.json')) icon = '⚙️';
+            if (name.endsWith('.png') || name.endsWith('.jpg') || name.endsWith('.svg')) icon = '🖼️';
+            console.log(`  ${icon} ${name}`);
+        });
+    } else {
+        console.log(`%cℹ️ No separate source files extracted from LLM output`, "color: gray");
+    }
+    
+    console.groupEnd();
+}
+
 function extractFilesFromYapping(yapping) {
     if (!yapping) return {};
     const files = {};
@@ -266,6 +294,7 @@ async function downloadZipFromDB() {
             for (const p of batchProjects) {
                 if (!p) continue;
                 
+                console.log(`[ZIP] Packing: ${p.title} (${p.id})`);
                 const folderName = p.folderName || `${(p.title || 'untitled').replace(/[^a-z0-9]/gi, '_').substring(0, 50)}-${p.id}`;
                 const projectFolder = projectsFolder.folder(folderName);
                 
@@ -446,6 +475,7 @@ async function getAllProjects() {
                 if (!item.site) {
                     updateProjectStatus(p.id, 'error', 'No Site Data');
                     dbEntry.error = "No site data linked to project";
+                    console.error(`❌ Project ${p.title} has no site data linked.`);
                 } else {
                     const siteId = item.site.id;
                     updateProjectStatus(p.id, 'fetching', 'Fetching source...');
@@ -457,6 +487,8 @@ async function getAllProjects() {
                         // 1. Save main HTML
                         if (siteData.site && siteData.site.html) {
                             dbEntry.html = siteData.site.html;
+                        } else {
+                             console.warn(`⚠️ HTML missing for ${p.title} (site: ${siteId})`);
                         }
 
                         // 2. Extract Files from Yapping (LLM Output)
@@ -467,6 +499,9 @@ async function getAllProjects() {
                         
                         // 3. Save Metadata (Full item)
                         dbEntry.info = item;
+
+                        // Log Tree Structure
+                        logProjectStructure(p.title, p.id, dbEntry.files, dbEntry.html ? dbEntry.html.length : 0);
 
                         const fileCount = Object.keys(dbEntry.files || {}).length;
                         updateProjectStatus(p.id, 'done', `Backed up (${fileCount} files)`);
